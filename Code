@@ -1,0 +1,421 @@
+const CONFIG = {
+  // CAMBIO CLAVE: Define si se usa la hoja asociada al código (true) o el SHEET_ID (false)
+  USE_ACTIVE_SHEET: false, 
+  
+  // El ID sigue siendo necesario si USE_ACTIVE_SHEET es false 
+
+// COLUMNAS define el tipo de datos de cada columna en la planilla
+
+  SHEET_ID: 'ID_DE LA PLANILLA', 
+  SHEET_NAME: 'datos',
+  RANGE: 'A1:F',
+  COLUMNAS: {
+    NOMBRE: 0,
+    DNI: 1,
+    ETIQUETAS: 2,
+    EMAIL: 3,
+    TELEFONO: 4,
+    FNAC: 5
+  },
+  PEOPLE_FIELDS: 'names,emailAddresses,phoneNumbers,userDefined,memberships',
+  PAGE_SIZE: 500,
+  MY_CONTACTS_RESOURCE_NAME: 'contactGroups/myContacts'
+};
+
+const SYNC_DATA_KEY = 'DATOS_SYNC';
+
+// -----------------------------------------------------------------------------
+// FUNCIONES PRINCIPALES
+// -----------------------------------------------------------------------------
+
+/**
+ * Función principal que orquesta la sincronización de contactos.
+ */
+function actualizar() {
+  const diccionario = crearDiccionarioPersonalizado();
+  Logger.log('Diccionario de Hoja de Cálculo: ' + Object.keys(diccionario).length);
+
+  const contactos = obtenerTodosLosContactos();
+  Logger.log(`Contactos procesados: ${contactos.length}`);
+
+  const mapaExistentes = obtenerMapaContactosPorDni(contactos);
+  Logger.log(`Contactos existentes en People API (con DNI): ${Object.keys(mapaExistentes).length}`);
+
+  const numLimpiados = limpiarContactosNoIncluidos(contactos, diccionario);
+  Logger.log(`Total de contactos 'limpiados' (etiquetas eliminadas): ${numLimpiados}`);
+
+  sincronizarContactosDesdeDiccionario(diccionario, mapaExistentes);
+  Logger.log('\n✅ Proceso Finalizado.');
+}
+
+// -----------------------------------------------------------------------------
+// FUNCIONES DE CONTACTOS (PEOPLE API)
+// -----------------------------------------------------------------------------
+
+function obtenerTodosLosContactos(pageToken) {
+  const mapEtiquetas = _getGroupLabelsMap();
+  const respuesta = People.People.Connections.list('people/me', {
+    personFields: CONFIG.PEOPLE_FIELDS,
+    pageSize: CONFIG.PAGE_SIZE,
+    sortOrder: 'LAST_MODIFIED_DESCENDING',
+    pageToken: pageToken
+  });
+
+  let contactos = respuesta.connections
+    ?.map(persona => procesarContacto(persona, mapEtiquetas))
+    .filter(contacto => contacto !== null) ?? [];
+
+  if (respuesta.nextPageToken) {
+    contactos = contactos.concat(obtenerTodosLosContactos(respuesta.nextPageToken));
+  }
+  return contactos;
+}
+
+function _getGroupLabelsMap() {
+  const respuestaGrupos = People.ContactGroups.list();
+  const map = {};
+  respuestaGrupos.contactGroups?.forEach(grupo => {
+    map[grupo.resourceName] = grupo.name;
+  });
+  return map;
+}
+
+// La función original ya tiene el CONFIG definido arriba
+
+function limpiarContactosNoIncluidos(contactos, miDiccionario) {
+  const dnisValidos = new Set(Object.keys(miDiccionario));
+  let contadorLimpiados = 0;
+
+  // 1. Filtrar los contactos obsoletos (tienen DNI pero no están en la planilla)
+  const contactosALimpiar = contactos.filter(contacto => {
+    const dni = contacto.dni;
+    return contacto.resourceName && contacto.etag && dni && dni !== 'N/A' && !dnisValidos.has(dni);
+  });
+
+  Logger.log(`\n--- Contactos a LIMPIAR (${contactosALimpiar.length}) ---`);
+
+  // 2. Ejecutar la limpieza (actualización sin etiquetas)
+  contactosALimpiar.forEach(contacto => {
+    try {
+      const resourceName = contacto.resourceName;
+      const dniContacto = contacto.dni; // Obtenemos el DNI del contacto a limpiar
+
+      // Objeto 'Persona' mínimo para dejar solo 'Mis contactos' e incluir DNI
+      const payloadLimpieza = {
+        memberships: [{
+          contactGroupMembership: {
+            contactGroupResourceName: CONFIG.MY_CONTACTS_RESOURCE_NAME
+          }
+        }],
+        userDefined: [{
+          key: 'DNI',
+          value: dniContacto // <--- DNI DEL CONTACTO A LIMPIAR
+        }, {
+          key: SYNC_DATA_KEY,
+          value: 'OBSOLETO' // <--- MARCA DE OBSOLETO
+        }]
+      };
+
+      // Creamos un payload completo, añadiendo ETag para la actualización
+      const finalPayload = {
+        ...payloadLimpieza,
+        etag: contacto.etag
+      };
+
+      People.People.updateContact(finalPayload, resourceName, {
+        updatePersonFields: `memberships,userDefined` // Solo actualizamos la membresía y userDefined
+      });
+      contadorLimpiados++;
+      Logger.log(`✅ Limpiado: ${contacto.nombre} (${dniContacto}). Etiquetas removidas. DNI preservado.`);
+    } catch (e) {
+      Logger.log(`❌ ERROR al limpiar ${contacto.nombre} (${contacto.dni}): ${e.toString()}`);
+    }
+  });
+
+  return contadorLimpiados;
+}
+
+function sincronizarContactosDesdeDiccionario(miDiccionario, mapaContactosExistentes) {
+  let [contadorCreados, contadorActualizados] = [0, 0];
+  const CAMPOS_A_ACTUALIZAR = 'names,emailAddresses,phoneNumbers,userDefined,memberships,birthdays';
+
+  const mapEtiquetas = _getGroupLabelsMap();
+  const mapLabelToResourceName = Object.fromEntries(
+    Object.entries(mapEtiquetas).map(([k, v]) => [v, k])
+  );
+
+  const etiquetasRequeridas = obtenerEtiquetasRequeridas(miDiccionario);
+  asegurarGruposExisten(Array.from(etiquetasRequeridas), mapLabelToResourceName);
+
+  for (const dni in miDiccionario) {
+    const datosDiccionario = miDiccionario[dni];
+    const contactoExistente = mapaContactosExistentes[dni];
+    const personaPayload = construirPayloadPersona(dni, datosDiccionario, mapLabelToResourceName);
+
+    if (contactoExistente) {
+      if (hayDiferencias(datosDiccionario, contactoExistente, dni)) {
+        try {
+          personaPayload.etag = contactoExistente.etag;
+          People.People.updateContact(personaPayload, contactoExistente.resourceName, {
+            updatePersonFields: CAMPOS_A_ACTUALIZAR
+          });
+          contadorActualizados++;
+        } catch (e) {
+          Logger.log(`❌ ERROR al actualizar ${dni}: ${e.toString()}`);
+        }
+      }
+    } else {
+      try {
+        People.People.createContact(personaPayload);
+        contadorCreados++;
+      } catch (e) {
+        Logger.log(`❌ ERROR al crear ${dni}: ${e.toString()}`);
+      }
+    }
+  }
+
+  Logger.log(`Contactos CREADOS: ${contadorCreados}`);
+  Logger.log(`Contactos ACTUALIZADOS: ${contadorActualizados}`);
+}
+
+// -----------------------------------------------------------------------------
+// FUNCIONES DE UTILIDAD Y LÓGICA
+// -----------------------------------------------------------------------------
+
+function crearDiccionarioPersonalizado() {
+  const { USE_ACTIVE_SHEET, SHEET_ID, SHEET_NAME, RANGE, COLUMNAS } = CONFIG;
+  const dniIndex = COLUMNAS.DNI;
+
+  try {
+    let spreadsheet;
+    
+    // 💡 Lógica de alternancia para obtener la hoja de cálculo
+    if (USE_ACTIVE_SHEET) {
+      Logger.log('Usando Hoja de Cálculo asociada al código (Activa).');
+      // Opción A: Hoja de cálculo asociada al código
+      spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    } else {
+      if (!SHEET_ID) throw new Error('SHEET_ID no definido y USE_ACTIVE_SHEET es false.');
+      Logger.log(`Usando Hoja de Cálculo por ID: ${SHEET_ID}`);
+      // Opción B: Hoja de cálculo definida por ID
+      spreadsheet = SpreadsheetApp.openById(SHEET_ID);
+    }
+    
+    if (!spreadsheet) throw new Error('No se pudo obtener la Hoja de Cálculo.');
+
+    // Continuar obteniendo la hoja por nombre y los datos
+    const sheet = spreadsheet.getSheetByName(SHEET_NAME);
+    if (!sheet) throw new Error(`Hoja '${SHEET_NAME}' no encontrada.`);
+
+    const data = sheet.getRange(RANGE).getValues();
+    const diccionario = {};
+    // ... (el resto del código para procesar 'data' permanece igual)
+
+    data.forEach(row => {
+      const dniRaw = row[dniIndex];
+      let dni = String(dniRaw).replace(/[^0-9A-Z]/gi, '').trim();
+
+      if (!dni || dni.length < 4) return;
+
+      dni = dni.toUpperCase();
+
+      const datos = {
+        nombre: String(row[COLUMNAS.NOMBRE] || '').trim(),
+        email: String(row[COLUMNAS.EMAIL] || '').trim().toLowerCase(),
+        telefono: row[COLUMNAS.TELEFONO] || '',
+        fnac: row[COLUMNAS.FNAC] || '',
+        etiquetas: String(row[COLUMNAS.ETIQUETAS] || '').trim()
+      };
+
+      diccionario[dni] = datos;
+    });
+
+    return diccionario;
+  } catch (e) {
+    Logger.log(`❌ ERROR en crearDiccionarioPersonalizado: ${e.message}`);
+    return {};
+  }
+}
+
+function obtenerMapaContactosPorDni(contactos) {
+  const mapaContactos = {};
+  contactos.forEach(contacto => {
+    if (contacto.dni && contacto.dni !== 'N/A') {
+      mapaContactos[contacto.dni] = contacto;
+    }
+  });
+  return mapaContactos;
+}
+
+function procesarContacto(persona, mapEtiquetas) {
+  const userDefinedMap = (persona.userDefined || []).reduce((acc, field) => {
+    acc[field.key] = field.value;
+    return acc;
+  }, {});
+
+  const dni = extraerCampoUserDefined(persona.userDefined, 'DNI');
+  if (dni === 'N/A') return null; // Filtrar contactos sin DNI para la sincronización
+
+  return {
+    resourceName: persona.resourceName,
+    etag: persona.etag,
+    dni: dni,
+    nombre: persona.names?.[0]?.displayName ?? '',
+    email: persona.emailAddresses?.[0]?.value ?? 'N/A',
+    telefono: persona.phoneNumbers?.[0]?.value ?? 'N/A',
+    datosSyncCodificados: userDefinedMap[SYNC_DATA_KEY] ?? '',
+    etiquetas: extraerEtiquetas(persona.memberships, mapEtiquetas)
+  };
+}
+
+function extraerCampoUserDefined(userDefined, key) {
+  if (!userDefined) return 'N/A';
+  const campo = userDefined.find(campo => campo.key === key);
+  return campo?.value ?? 'N/A';
+}
+
+function extraerEtiquetas(memberships, mapEtiquetas) {
+  if (!memberships) return [];
+  return memberships
+    .filter(m => m.contactGroupMembership)
+    .map(m => m.contactGroupMembership.contactGroupResourceName)
+    .map(resourceName => mapEtiquetas[resourceName])
+    .filter(nombre => nombre && nombre !== 'Mis contactos');
+}
+
+function construirPayloadPersona(dni, datos, mapLabelToResourceName) {
+  const nombreCompleto = datos.nombre;
+  let givenName = nombreCompleto;
+  let familyName = '';
+
+  if (nombreCompleto.includes(',')) {
+    const partes = nombreCompleto.split(',', 2).map(p => p.trim());
+    if (partes.length === 2) {
+      [familyName, givenName] = partes;
+    }
+  }
+
+  const datosParaCodificar = {
+    nombre: datos.nombre,
+    fnac: datos.fnac,
+    etiquetas: datos.etiquetas,
+    email: datos.email,
+    telefono: datos.telefono
+  };
+  const datosCodificados = JSON.stringify(datosParaCodificar);
+
+  let memberships = [{
+    contactGroupMembership: {
+      contactGroupResourceName: CONFIG.MY_CONTACTS_RESOURCE_NAME
+    }
+  }];
+
+  const etiquetas = (typeof datos.etiquetas === 'string' && datos.etiquetas) ?
+    datos.etiquetas.split(',').map(e => e.trim()).filter(e => e) : [];
+
+  const membresiasPersonalizadas = etiquetas
+    .map(nombreEtiqueta => {
+      const resourceName = mapLabelToResourceName[nombreEtiqueta];
+      return resourceName ? {
+        contactGroupMembership: {
+          contactGroupResourceName: resourceName
+        }
+      } : null;
+    })
+    .filter(m => m !== null);
+
+  if (membresiasPersonalizadas.length > 0) {
+    memberships = [...membresiasPersonalizadas, ...memberships];
+  }
+
+  const payload = {
+    names: [{
+      givenName: givenName,
+      familyName: familyName
+    }],
+    emailAddresses: [{
+      value: datos.email,
+      type: 'work'
+    }],
+    phoneNumbers: [{
+      value: normalizarTelefono(datos.telefono),
+      type: 'mobile'
+    }],
+    userDefined: [{
+      key: 'DNI',
+      value: dni
+    }, {
+      key: SYNC_DATA_KEY,
+      value: datosCodificados
+    }],
+    memberships: memberships
+  };
+
+  if (datos['fnac']) {
+    const fecha = new Date(datos['fnac']);
+    payload.birthdays = [{
+      date: {
+        year: fecha.getFullYear(),
+        month: fecha.getMonth() + 1,
+        day: fecha.getDate()
+      }
+    }];
+  }
+
+  return payload;
+}
+
+function obtenerEtiquetasRequeridas(miDiccionario) {
+  const etiquetasRequeridas = new Set();
+  for (const dni in miDiccionario) {
+    const etiquetas = miDiccionario[dni].etiquetas;
+    if (typeof etiquetas === 'string' && etiquetas) {
+      etiquetas.split(',').map(e => e.trim()).filter(e => e).forEach(e => etiquetasRequeridas.add(e));
+    }
+  }
+  return etiquetasRequeridas;
+}
+
+function asegurarGruposExisten(nombresEtiquetas, mapLabelToResourceName) {
+  nombresEtiquetas.forEach(nombreEtiqueta => {
+    if (mapLabelToResourceName[nombreEtiqueta]) return;
+
+    Logger.log(`Creando grupo de contacto: "${nombreEtiqueta}"`);
+    try {
+      const nuevoGrupo = People.ContactGroups.create({
+        contactGroup: {
+          name: nombreEtiqueta
+        }
+      });
+      mapLabelToResourceName[nombreEtiqueta] = nuevoGrupo.resourceName;
+    } catch (e) {
+      Logger.log(`❌ ERROR al crear el grupo ${nombreEtiqueta}: ${e.toString()}`);
+    }
+  });
+}
+
+function normalizarTelefono(valorTelefono) {
+  if (!valorTelefono) return 'N/A';
+  let limpio = String(valorTelefono).replace(/[^0-9]/g, '');
+
+  if (limpio.length === 0) return 'N/A';
+
+  return (limpio.startsWith('54')) ? `+${limpio}` : `+54${limpio}`;
+}
+
+function hayDiferencias(datosDiccionario, contactoExistente, dni) {
+  const datosParaCodificar = {
+    nombre: datosDiccionario.nombre,
+    fnac: datosDiccionario.fnac,
+    etiquetas: datosDiccionario.etiquetas,
+    email: datosDiccionario.email,
+    telefono: datosDiccionario.telefono
+  };
+  const nuevosDatosCodificados = JSON.stringify(datosParaCodificar);
+
+  if (nuevosDatosCodificados !== contactoExistente.datosSyncCodificados) {
+    Logger.log(`[DIFF] Se requiere actualización para DNI ${dni}.`);
+    return true;
+  }
+  return false;
+}
